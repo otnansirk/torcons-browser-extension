@@ -77,7 +77,7 @@ document.addEventListener('DOMContentLoaded', () => {
       pendingAttachment = null;
       document.getElementById('attachment-preview').classList.add('hidden');
       document.querySelector('.attachment-content').innerHTML = '';
-      sendBtn.disabled = chatInput.value.trim().length === 0;
+      updateSendState();
     });
   }
 
@@ -86,6 +86,14 @@ document.addEventListener('DOMContentLoaded', () => {
   let chatMessages = [];
   let currentPageKey = null;
   let pendingAttachment = null;
+
+  // One request at a time per page: block sending while a reply (or image/video) is in progress.
+  const isBusy = () => Boolean(window.activeStreams && currentPageKey && window.activeStreams[currentPageKey]);
+  const updateSendState = () => {
+    const busy = isBusy();
+    sendBtn.disabled = busy || (chatInput.value.trim().length === 0 && !pendingAttachment);
+    sendBtn.title = busy ? 'Waiting for the current response to finish...' : '';
+  };
 
   const initPageKey = async () => {
     try {
@@ -369,7 +377,7 @@ document.addEventListener('DOMContentLoaded', () => {
     
     chatInput.style.height = 'auto';
     chatInput.style.height = (chatInput.scrollHeight) + 'px';
-    sendBtn.disabled = chatInput.value.trim().length === 0 && !pendingAttachment;
+    updateSendState();
   };
 
   // Handle SPA (Client-Side Rendering) navigation and tab title changes
@@ -433,7 +441,7 @@ document.addEventListener('DOMContentLoaded', () => {
   chatInput.addEventListener('input', () => {
     chatInput.style.height = 'auto';
     chatInput.style.height = (chatInput.scrollHeight) + 'px';
-    sendBtn.disabled = chatInput.value.trim().length === 0 && !pendingAttachment;
+    updateSendState();
   });
 
   chatInput.addEventListener('keydown', (e) => {
@@ -551,6 +559,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // 4. Send Message Logic
   async function handleSend() {
+    if (isBusy()) return;
     const text = chatInput.value.trim();
     if (!text && !pendingAttachment) return;
 
@@ -926,6 +935,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const requestMessages = [...chatMessages];
     
     window.activeStreams[requestPageKey] = { content: '', bubble: null };
+    updateSendState();
     
     if (currentPageKey === requestPageKey) appendTypingIndicator();
 
@@ -1166,6 +1176,7 @@ document.addEventListener('DOMContentLoaded', () => {
         history.push(assistantMessage);
         chrome.storage.local.set({ [requestPageKey]: history }, () => {
           delete window.activeStreams[requestPageKey];
+          updateSendState();
           if (currentPageKey === requestPageKey) {
             chatMessages = history;
             if (document.getElementById('typing-indicator')) removeTypingIndicator();
@@ -1176,6 +1187,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       if (currentPageKey === requestPageKey) removeTypingIndicator();
       delete window.activeStreams[requestPageKey];
+      updateSendState();
       console.error(error);
 
       if (error.message.startsWith('Authentication failed')) {
@@ -1252,7 +1264,7 @@ document.addEventListener('DOMContentLoaded', () => {
       attachmentContent.textContent = `"${normalizedAsk.text}"`;
     }
     
-    sendBtn.disabled = false;
+    updateSendState();
     chatInput.focus();
 
     // Remove inline summarize button if it exists
@@ -1262,6 +1274,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // 7. Summarize Page Logic
   async function triggerSummarize() {
+    if (isBusy()) return;
     const inlineContainer = document.getElementById('inline-summarize-container');
     if (inlineContainer) inlineContainer.remove();
 
