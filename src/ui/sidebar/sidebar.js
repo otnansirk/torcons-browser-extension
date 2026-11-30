@@ -10,8 +10,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const fileUpload = document.getElementById('file-upload');
   const chatHistory = document.getElementById('chat-history');
   const settingsBtn = document.getElementById('settings-btn');
+  const modelSelect = document.getElementById('model-select');
+  const upgradeModal = document.getElementById('upgrade-modal');
+  const upgradeModalMessage = document.getElementById('upgrade-modal-message');
+  const PRICING_URL = 'https://platform.torcons.ai/#/pricing';
   const removeAttachmentBtn = document.getElementById('remove-attachment-btn');
-  const DEFAULT_MODEL = 'Torcons';
   const MODEL_STORAGE_KEY = 'selectedModel';
 
   if (settingsBtn) {
@@ -44,6 +47,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   let authToken = null;
+  let availableModelsPromise = null;
   let chatMessages = [];
   let currentPageKey = null;
   let pendingAttachment = null;
@@ -75,6 +79,113 @@ document.addEventListener('DOMContentLoaded', () => {
       chrome.storage.local.get([MODEL_STORAGE_KEY], result => resolve(result[MODEL_STORAGE_KEY]));
     });
   };
+
+  // Models the current user can access, as reported by the server (filtered by plan/group).
+  const fetchAvailableModels = async () => {
+    const response = await fetch('https://chat.torcons.ai/api/models', {
+      headers: { 'Authorization': `Bearer ${authToken}` }
+    });
+    if (response.status === 401) {
+      chrome.storage.local.remove(['token']);
+      throw new Error("Authentication failed. Please sign in again.");
+    }
+    if (!response.ok) throw new Error(`Failed to load models: ${response.status}`);
+    const { data = [] } = await response.json();
+    return data
+      .filter(model => model.info?.is_active !== false && !model.info?.meta?.hidden)
+      .map(model => ({
+        id: model.id,
+        name: model.name || model.id,
+        // Set by the server when the user's plan does not include this model.
+        locked: model.locked === true,
+        requiredTier: model.required_tier_label || null
+      }));
+  };
+
+  // Keep the stored model if it is still available, otherwise use the first available one.
+  const resolveModel = async () => {
+    if (!availableModelsPromise) {
+      availableModelsPromise = fetchAvailableModels().catch(error => {
+        availableModelsPromise = null;
+        throw error;
+      });
+    }
+    const models = (await availableModelsPromise).filter(m => !m.locked);
+    if (models.length === 0) throw new Error("No models are available for your plan.");
+
+    const storedModel = await getStoredModel();
+    const model = models.some(m => m.id === storedModel) ? storedModel : models[0].id;
+    if (model !== storedModel) chrome.storage.local.set({ [MODEL_STORAGE_KEY]: model });
+    return model;
+  };
+
+  const renderModelSelect = async () => {
+    modelSelect.disabled = true;
+    try {
+      const selected = await resolveModel();
+      const models = await availableModelsPromise;
+      modelSelect.innerHTML = '';
+      models.forEach(({ id, name, locked, requiredTier }) => {
+        const option = document.createElement('option');
+        option.value = id;
+        option.textContent = locked ? `🔒 ${name}${requiredTier ? ` (${requiredTier})` : ''}` : name;
+        if (locked) {
+          option.dataset.locked = 'true';
+          option.dataset.name = name;
+          option.dataset.requiredTier = requiredTier || '';
+          option.title = requiredTier
+            ? `Available from the ${requiredTier} plan`
+            : 'Not available on your plan';
+        }
+        modelSelect.appendChild(option);
+      });
+      modelSelect.value = selected;
+      modelSelect.title = selected;
+      modelSelect.dataset.current = selected;
+      modelSelect.disabled = false;
+    } catch (error) {
+      console.error(error);
+      modelSelect.innerHTML = '<option value="">No models</option>';
+      modelSelect.title = error.message;
+    }
+  };
+
+  const showUpgradeModal = (modelName, requiredTier) => {
+    upgradeModalMessage.textContent = requiredTier
+      ? `${modelName} is available from the ${requiredTier} plan. Upgrade your plan to use this model and get a larger quota.`
+      : `${modelName} is not available on your plan.`;
+    upgradeModal.classList.remove('hidden');
+  };
+
+  const hideUpgradeModal = () => upgradeModal.classList.add('hidden');
+
+  document.getElementById('upgrade-modal-cancel').addEventListener('click', hideUpgradeModal);
+  document.getElementById('upgrade-modal-confirm').addEventListener('click', () => {
+    chrome.tabs.create({ url: PRICING_URL });
+    hideUpgradeModal();
+  });
+  upgradeModal.addEventListener('click', event => {
+    if (event.target === upgradeModal) hideUpgradeModal();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') hideUpgradeModal();
+  });
+
+  modelSelect.addEventListener('change', () => {
+    const option = modelSelect.selectedOptions[0];
+    if (!option || !option.value) return;
+
+    if (option.dataset.locked === 'true') {
+      // Locked by plan: keep the previous model and offer an upgrade instead.
+      modelSelect.value = modelSelect.dataset.current || '';
+      showUpgradeModal(option.dataset.name, option.dataset.requiredTier);
+      return;
+    }
+
+    modelSelect.dataset.current = option.value;
+    modelSelect.title = option.value;
+    chrome.storage.local.set({ [MODEL_STORAGE_KEY]: option.value });
+  });
 
   async function loadSystemConfig() {
     try {
@@ -141,7 +252,9 @@ document.addEventListener('DOMContentLoaded', () => {
     chrome.storage.local.get(['token'], async (result) => {
       const loadingOverlay = document.getElementById('loading-overlay');
       if (result.token) {
+        if (authToken !== result.token) availableModelsPromise = null;
         authToken = result.token;
+        renderModelSelect();
         loginView.classList.add('hidden');
         chatView.classList.remove('hidden');
         if (loadingOverlay) loadingOverlay.classList.add('hidden');
@@ -541,8 +654,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return { role: msg.role, content: msg.content };
       });
       const pageContext = await getCurrentPageContext(requestPageKey);
-      const storedModel = await getStoredModel();
-      const selectedModel = storedModel || DEFAULT_MODEL;
+      const selectedModel = await resolveModel();
 
       if (pageContext && apiMessages.length > 0 && apiMessages[0].role === 'system') {
         apiMessages[0] = {
