@@ -500,6 +500,35 @@ body {
   color: var(--text-secondary);
 }
 
+/* Generated images */
+.generated-image {
+  margin-top: 8px;
+  min-height: 120px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.generated-video {
+  display: block;
+  width: 100%;
+  max-width: 320px;
+  margin-top: 8px;
+  border-radius: 8px;
+  background: #000;
+}
+
+.media-generation-status {
+  margin-top: 8px;
+  font-size: 13px;
+  font-style: italic;
+  color: var(--text-secondary);
+  animation: pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 0.5; }
+  50% { opacity: 1; }
+}
+
 /* Upgrade Modal */
 .modal-backdrop {
   position: absolute;

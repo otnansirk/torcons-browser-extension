@@ -14,6 +14,41 @@ document.addEventListener('DOMContentLoaded', () => {
   const upgradeModal = document.getElementById('upgrade-modal');
   const upgradeModalMessage = document.getElementById('upgrade-modal-message');
   const PRICING_URL = 'https://platform.torcons.ai/#/pricing';
+  const API_BASE_URL = 'https://chat.torcons.ai';
+
+  // Offered to the model on every chat request; the model decides from the user's intent
+  // whether an image or a video should be generated, and we then call the matching API.
+  const MEDIA_TOOLS = [
+    {
+      type: 'function',
+      function: {
+        name: 'generate_image',
+        description: 'Create a NEW still image from a text description. Call this only when the user explicitly asks you to create, make, draw, generate, design or render a new image, picture, illustration, logo, poster or artwork (e.g. "buatkan gambar kucing", "generate a logo"). Never call it when the user asks about, describes, summarizes or explains existing images, pages, articles or attachments (e.g. "gambar di artikel ini tentang apa?", "what is in this picture?") - answer those with text. Never call it when the user asks for a video or animation - use generate_video instead.',
+        parameters: {
+          type: 'object',
+          properties: {
+            prompt: { type: 'string', description: 'A detailed English description of the image to generate.' }
+          },
+          required: ['prompt']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'generate_video',
+        description: 'Create a NEW short video clip from a text description. Call this only when the user explicitly asks you to create, make, generate or render a new video, clip, animation or moving scene (e.g. "buatkan video kucing berjalan", "generate a video of waves"). Never call it when the user asks about, describes, summarizes or explains existing videos, pages or attachments (e.g. "video di halaman ini tentang apa?") - answer those with text.',
+        parameters: {
+          type: 'object',
+          properties: {
+            prompt: { type: 'string', description: 'A detailed English description of the video to generate, including the subject, motion, camera and lighting.' }
+          },
+          required: ['prompt']
+        }
+      }
+    }
+  ];
+
   const removeAttachmentBtn = document.getElementById('remove-attachment-btn');
   const MODEL_STORAGE_KEY = 'selectedModel';
 
@@ -553,6 +588,154 @@ document.addEventListener('DOMContentLoaded', () => {
     await fetchAIResponse();
   }
 
+  // Generate an image through the server's image API and return its absolute URL.
+  async function generateImage(prompt) {
+    const response = await fetch(`${API_BASE_URL}/api/v1/images/generations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${authToken}`
+      },
+      body: JSON.stringify({ prompt })
+    });
+
+    if (response.status === 401) {
+      chrome.storage.local.remove(['token']);
+      throw new Error("Authentication failed. Please sign in again.");
+    }
+    if (!response.ok) {
+      const errorBody = await response.json().catch(() => null);
+      const detail = errorBody && (errorBody.detail || (errorBody.error && errorBody.error.message));
+      throw new Error(`Image generation failed${detail ? `: ${detail}` : ` (${response.status})`}`);
+    }
+
+    const data = await response.json();
+    const url = Array.isArray(data) && data[0] && data[0].url;
+    if (!url) throw new Error('Image generation failed: no image returned.');
+    return new URL(url, API_BASE_URL).href;
+  }
+
+  const VIDEO_POLL_INTERVAL_MS = 2500;
+  const VIDEO_MAX_PROCESSING_POLLS = 120; // ~5 minutes once the job leaves the queue
+  const VIDEO_MAX_TOTAL_POLLS = 1080;     // ~45 minutes including time spent queued
+
+  // Start a video job, poll until it finishes, and return the absolute download URL.
+  async function generateVideo(prompt, onStatus) {
+    const headers = {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${authToken}`
+    };
+    const response = await fetch(`${API_BASE_URL}/api/v1/videos/generate`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ workflowType: 'text2vid', prompt })
+    });
+
+    if (response.status === 401) {
+      chrome.storage.local.remove(['token']);
+      throw new Error("Authentication failed. Please sign in again.");
+    }
+    const job = await response.json().catch(() => null);
+    if (!response.ok || !job || !job.promptId) {
+      const detail = job && (job.detail || job.error);
+      throw new Error(`Video generation failed${detail ? `: ${detail}` : ` (${response.status})`}`);
+    }
+
+    const promptId = job.promptId;
+    let processingPolls = 0;
+    for (let totalPolls = 1; totalPolls <= VIDEO_MAX_TOTAL_POLLS; totalPolls++) {
+      await new Promise(resolve => setTimeout(resolve, VIDEO_POLL_INTERVAL_MS));
+
+      let status = null;
+      try {
+        const statusResponse = await fetch(`${API_BASE_URL}/api/v1/videos/status/${encodeURIComponent(promptId)}`, { headers });
+        status = statusResponse.ok ? await statusResponse.json() : null;
+      } catch (e) {
+        // Transient network error: keep polling.
+      }
+      if (!status) continue;
+
+      if (onStatus) onStatus(status.status);
+      if (status.status !== 'queued') processingPolls++;
+
+      if (status.status === 'completed' && status.videoUrl) {
+        // Same download URL the web app builds from the ComfyUI output reference.
+        const output = new URL(status.videoUrl, API_BASE_URL).searchParams;
+        // The raw videoUrl points at an internal render server, so only the proxied download works.
+        if (!output.get('filename')) throw new Error('Video generation failed: no video file returned.');
+        const query = new URLSearchParams({
+          filename: output.get('filename'),
+          subfolder: output.get('subfolder') || '',
+          type: output.get('type') || 'output'
+        });
+        return `${API_BASE_URL}/api/v1/videos/download/${encodeURIComponent(promptId)}?${query}`;
+      }
+      if (status.status === 'error') {
+        throw new Error(`Video generation failed${status.error ? `: ${status.error}` : '.'}`);
+      }
+      if (processingPolls > VIDEO_MAX_PROCESSING_POLLS) break;
+    }
+    throw new Error('Video generation failed or timed out.');
+  }
+
+  // Generated media is served behind auth, so load it with the token into blob URLs.
+  const generatedMediaCache = new Map();
+  async function loadAuthorizedMedia(url) {
+    if (!generatedMediaCache.has(url)) {
+      const promise = fetch(url, { headers: { 'Authorization': `Bearer ${authToken}` } })
+        .then(response => {
+          if (!response.ok) throw new Error(`Failed to load media: ${response.status}`);
+          return response.blob();
+        })
+        .then(blob => URL.createObjectURL(blob))
+        .catch(error => {
+          generatedMediaCache.delete(url);
+          throw error;
+        });
+      generatedMediaCache.set(url, promise);
+    }
+    return generatedMediaCache.get(url);
+  }
+
+  function renderGeneratedMedia(bubble, { images = [], videos = [] }) {
+    const items = [
+      ...images.map(url => ({ url, kind: 'image' })),
+      ...videos.map(url => ({ url, kind: 'video' }))
+    ];
+    items.forEach(({ url, kind }) => {
+      let wrapper;
+      let media;
+      if (kind === 'image') {
+        wrapper = document.createElement('a');
+        wrapper.target = '_blank';
+        media = document.createElement('img');
+        media.className = 'message-image generated-image';
+        media.alt = 'Generated image';
+        wrapper.appendChild(media);
+      } else {
+        media = document.createElement('video');
+        media.className = 'generated-video';
+        media.controls = true;
+        media.playsInline = true;
+        media.preload = 'metadata';
+        wrapper = media;
+      }
+      bubble.appendChild(wrapper);
+
+      loadAuthorizedMedia(url)
+        .then(blobUrl => {
+          media.src = blobUrl;
+          if (kind === 'image') wrapper.href = blobUrl;
+        })
+        .catch(error => {
+          console.error(error);
+          wrapper.replaceWith(Object.assign(document.createElement('em'), {
+            textContent: kind === 'image' ? 'Image could not be loaded.' : 'Video could not be loaded.'
+          }));
+        });
+    });
+  }
+
   // 5. Append Message to UI
   function appendMessage(role, msg) {
     const msgDiv = document.createElement('div');
@@ -566,6 +749,9 @@ document.addEventListener('DOMContentLoaded', () => {
         <div class="avatar"><img src="/assets/favicon-96x96.png" alt="Torcons"></div>
         <div class="bubble" style="line-height: 1.6;">${renderMarkdown(content)}</div>
       `;
+      if (files.length === 0 && msg && (Array.isArray(msg.images) || Array.isArray(msg.videos))) {
+        renderGeneratedMedia(msgDiv.querySelector('.bubble'), msg);
+      }
     } else {
       msgDiv.innerHTML = `<div class="bubble">${renderUserContent(content, files)}</div>`;
     }
@@ -651,6 +837,13 @@ document.addEventListener('DOMContentLoaded', () => {
           });
           return { role: msg.role, content: newContent };
         }
+        if (msg.imagePrompt || msg.videoPrompt) {
+          const notes = [
+            msg.imagePrompt ? `[Generated image: ${msg.imagePrompt}]` : '',
+            msg.videoPrompt ? `[Generated video: ${msg.videoPrompt}]` : ''
+          ].filter(Boolean).join('\n');
+          return { role: msg.role, content: `${msg.content || ''}\n\n${notes}`.trim() };
+        }
         return { role: msg.role, content: msg.content };
       });
       const pageContext = await getCurrentPageContext(requestPageKey);
@@ -673,6 +866,7 @@ document.addEventListener('DOMContentLoaded', () => {
         body: JSON.stringify({
           model: selectedModel,
           messages: apiMessages,
+          tools: MEDIA_TOOLS,
           stream: true
         })
       });
@@ -702,6 +896,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const decoder = new TextDecoder('utf-8');
 
       let fullContent = '';
+      const toolCalls = [];
       
       if (currentPageKey === requestPageKey) {
         const msgDiv = appendMessage('ai', '');
@@ -726,6 +921,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = JSON.parse(trimmed.slice(6));
                 if (data.choices && data.choices.length > 0) {
                   const delta = data.choices[0].delta;
+                  if (delta && Array.isArray(delta.tool_calls)) {
+                    delta.tool_calls.forEach(toolCall => {
+                      const index = toolCall.index || 0;
+                      const slot = toolCalls[index] || (toolCalls[index] = { name: '', arguments: '' });
+                      if (toolCall.function && toolCall.function.name) slot.name = toolCall.function.name;
+                      if (toolCall.function && toolCall.function.arguments) slot.arguments += toolCall.function.arguments;
+                    });
+                  }
                   if (delta && delta.content) {
                     fullContent += delta.content;
                     window.activeStreams[requestPageKey].content = fullContent;
@@ -747,9 +950,59 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
 
+      // The model asked for an image or video: generate it with the matching API.
+      const assistantMessage = { role: "assistant", content: fullContent };
+      const mediaCall = toolCalls.find(call => call && (call.name === 'generate_image' || call.name === 'generate_video'));
+      if (mediaCall) {
+        const isVideo = mediaCall.name === 'generate_video';
+        let mediaPrompt = '';
+        try {
+          mediaPrompt = (JSON.parse(mediaCall.arguments || '{}').prompt || '').trim();
+        } catch (e) {
+          // Fall back to the user's own words below.
+        }
+        if (!mediaPrompt) {
+          const lastUser = [...requestMessages].reverse().find(msg => msg.role === 'user');
+          mediaPrompt = lastUser && typeof lastUser.content === 'string' ? lastUser.content : '';
+        }
+
+        const getBubble = () => currentPageKey === requestPageKey && window.activeStreams[requestPageKey]
+          ? window.activeStreams[requestPageKey].bubble
+          : null;
+        const status = document.createElement('p');
+        status.className = 'media-generation-status';
+        status.textContent = isVideo ? 'Generating video... this can take a few minutes.' : 'Generating image...';
+        if (getBubble()) getBubble().appendChild(status);
+        if (currentPageKey === requestPageKey) chatHistory.scrollTop = chatHistory.scrollHeight;
+
+        try {
+          if (isVideo) {
+            const videoUrl = await generateVideo(mediaPrompt, jobStatus => {
+              status.textContent = jobStatus === 'queued' || jobStatus === 'pending'
+                ? 'Video is queued... this can take a few minutes.'
+                : 'Generating video... this can take a few minutes.';
+            });
+            assistantMessage.videos = [videoUrl];
+            assistantMessage.videoPrompt = mediaPrompt;
+          } else {
+            assistantMessage.images = [await generateImage(mediaPrompt)];
+            assistantMessage.imagePrompt = mediaPrompt;
+          }
+          status.remove();
+          if (getBubble()) renderGeneratedMedia(getBubble(), assistantMessage);
+        } catch (mediaError) {
+          if (mediaError.message.startsWith('Authentication failed')) throw mediaError;
+          console.error(mediaError);
+          status.remove();
+          assistantMessage.content = `${fullContent}\n\n⚠️ ${mediaError.message}`.trim();
+          if (getBubble()) getBubble().innerHTML = renderMarkdown(assistantMessage.content);
+        }
+        if (currentPageKey === requestPageKey) chatHistory.scrollTop = chatHistory.scrollHeight;
+      }
+
       chrome.storage.local.get([requestPageKey], (result) => {
         const history = result[requestPageKey] || [];
-        history.push({ role: "assistant", content: fullContent });
+        history.push(assistantMessage);
         chrome.storage.local.set({ [requestPageKey]: history }, () => {
           delete window.activeStreams[requestPageKey];
           if (currentPageKey === requestPageKey) {
