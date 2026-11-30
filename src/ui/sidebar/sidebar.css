@@ -516,17 +516,102 @@ body {
   background: #000;
 }
 
-.media-generation-status {
+.generation-card {
+  position: relative;
+  width: 260px;
+  max-width: 100%;
+  aspect-ratio: 1 / 1;
   margin-top: 8px;
-  font-size: 13px;
-  font-style: italic;
-  color: var(--text-secondary);
-  animation: pulse 1.5s ease-in-out infinite;
+  border-radius: 12px;
+  border: 1px solid var(--glass-border);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background:
+    radial-gradient(circle at 30% 20%, rgba(59, 130, 246, 0.25), transparent 60%),
+    radial-gradient(circle at 70% 80%, rgba(168, 85, 247, 0.25), transparent 60%),
+    rgba(255, 255, 255, 0.04);
+  background-size: 200% 200%;
+  animation: generation-glow 6s ease-in-out infinite;
+  transition: opacity 0.3s ease;
 }
 
-@keyframes pulse {
-  0%, 100% { opacity: 0.5; }
-  50% { opacity: 1; }
+/* Light sweep across the box while generating */
+.generation-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 30%, rgba(255, 255, 255, 0.08) 50%, transparent 70%);
+  transform: translateX(-100%);
+  animation: generation-shimmer 1.8s ease-in-out infinite;
+}
+
+.generation-card.done {
+  opacity: 0.6;
+}
+
+.generation-ring {
+  position: relative;
+  width: 72px;
+  height: 72px;
+}
+
+.generation-ring svg {
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+
+.generation-ring circle {
+  fill: none;
+  stroke-width: 5;
+}
+
+.generation-ring-track {
+  stroke: rgba(255, 255, 255, 0.1);
+}
+
+.generation-ring-bar {
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.3s ease;
+}
+
+.generation-percent {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.generation-label {
+  position: relative;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+@keyframes generation-shimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+
+@keyframes generation-glow {
+  0%, 100% { background-position: 0% 0%; }
+  50% { background-position: 100% 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .generation-card,
+  .generation-card::before {
+    animation: none;
+  }
 }
 
 /* Upgrade Modal */

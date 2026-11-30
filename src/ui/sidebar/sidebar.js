@@ -736,6 +736,109 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // Recognise a media tool call the model wrote out as text, e.g. "[Generated image: ...]"
+  // or a raw JSON tool call. Only matches when the whole reply is that call.
+  function parseTextMediaCall(text) {
+    const trimmed = (text || '').replace(/<\/?tool_call>/g, '').trim();
+    if (!trimmed) return null;
+
+    const note = trimmed.match(/^\[(?:generated?|generating)[ _](image|video)\s*:\s*([\s\S]+)\]$/i);
+    if (note) {
+      return {
+        name: note[1].toLowerCase() === 'video' ? 'generate_video' : 'generate_image',
+        arguments: JSON.stringify({ prompt: note[2].trim() })
+      };
+    }
+
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const json = JSON.parse(trimmed);
+        const name = json.name || (json.function && json.function.name);
+        let args = json.arguments || json.parameters || (json.function && json.function.arguments) || {};
+        if (typeof args === 'string') args = JSON.parse(args);
+        if ((name === 'generate_image' || name === 'generate_video') && args.prompt) {
+          return { name, arguments: JSON.stringify({ prompt: String(args.prompt) }) };
+        }
+      } catch (e) {
+        // Not a JSON tool call.
+      }
+    }
+    return null;
+  }
+
+  // Square "generating" card with a circular progress ring and the percentage in the middle.
+  // The image/video APIs do not report real progress, so the percentage is a time-based
+  // estimate that eases towards 95% and jumps to 100% when the result arrives.
+  const GENERATION_ESTIMATE_MS = { image: 40000, video: 90000 };
+  const PROGRESS_RING_RADIUS = 26;
+  const PROGRESS_RING_LENGTH = 2 * Math.PI * PROGRESS_RING_RADIUS;
+
+  let generationCardCount = 0;
+  function createGenerationCard(kind) {
+    const gradientId = `generation-ring-gradient-${++generationCardCount}`;
+    const card = document.createElement('div');
+    card.className = 'generation-card';
+    card.setAttribute('role', 'progressbar');
+    card.setAttribute('aria-valuemin', '0');
+    card.setAttribute('aria-valuemax', '100');
+    card.innerHTML = `
+      <div class="generation-ring">
+        <svg viewBox="0 0 64 64" aria-hidden="true">
+          <defs>
+            <linearGradient id="${gradientId}" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#3b82f6" />
+              <stop offset="100%" stop-color="#a855f7" />
+            </linearGradient>
+          </defs>
+          <circle class="generation-ring-track" cx="32" cy="32" r="${PROGRESS_RING_RADIUS}" />
+          <circle class="generation-ring-bar" cx="32" cy="32" r="${PROGRESS_RING_RADIUS}" stroke="url(#${gradientId})"
+            stroke-dasharray="${PROGRESS_RING_LENGTH}" stroke-dashoffset="${PROGRESS_RING_LENGTH}" />
+        </svg>
+        <span class="generation-percent">0%</span>
+      </div>
+      <p class="generation-label"></p>
+    `;
+
+    const bar = card.querySelector('.generation-ring-bar');
+    const percentText = card.querySelector('.generation-percent');
+    const label = card.querySelector('.generation-label');
+    const estimate = GENERATION_ESTIMATE_MS[kind] || GENERATION_ESTIMATE_MS.image;
+    const startedAt = Date.now();
+    let percent = 0;
+
+    const render = value => {
+      percent = value;
+      bar.setAttribute('stroke-dashoffset', String(PROGRESS_RING_LENGTH * (1 - value / 100)));
+      percentText.textContent = `${value}%`;
+      card.setAttribute('aria-valuenow', String(value));
+    };
+    const setLabel = text => { label.textContent = text; };
+
+    setLabel(kind === 'video' ? 'Generating video...' : 'Generating image...');
+    const timer = setInterval(() => {
+      // Reaches ~90% at the expected duration, then creeps towards (never past) 95%.
+      const elapsed = Date.now() - startedAt;
+      const estimated = Math.floor(95 * (1 - Math.exp(-2.3 * elapsed / estimate)));
+      if (estimated > percent) render(estimated);
+    }, 250);
+
+    return {
+      element: card,
+      setLabel,
+      async complete() {
+        clearInterval(timer);
+        render(100);
+        card.classList.add('done');
+        await new Promise(resolve => setTimeout(resolve, 400));
+        card.remove();
+      },
+      remove() {
+        clearInterval(timer);
+        card.remove();
+      }
+    };
+  }
+
   // 5. Append Message to UI
   function appendMessage(role, msg) {
     const msgDiv = document.createElement('div');
@@ -827,7 +930,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (currentPageKey === requestPageKey) appendTypingIndicator();
 
     try {
-      let apiMessages = requestMessages.map(msg => {
+      let apiMessages = requestMessages.flatMap((msg, msgIndex) => {
         if (msg.files && msg.files.length > 0) {
           const newContent = [{ type: 'text', text: msg.content }];
           msg.files.forEach(f => {
@@ -838,11 +941,27 @@ document.addEventListener('DOMContentLoaded', () => {
           return { role: msg.role, content: newContent };
         }
         if (msg.imagePrompt || msg.videoPrompt) {
-          const notes = [
-            msg.imagePrompt ? `[Generated image: ${msg.imagePrompt}]` : '',
-            msg.videoPrompt ? `[Generated video: ${msg.videoPrompt}]` : ''
-          ].filter(Boolean).join('\n');
-          return { role: msg.role, content: `${msg.content || ''}\n\n${notes}`.trim() };
+          // Replay earlier generations as real tool calls + results (not as text the model could imitate).
+          const calls = [
+            msg.imagePrompt ? { name: 'generate_image', prompt: msg.imagePrompt, kind: 'image' } : null,
+            msg.videoPrompt ? { name: 'generate_video', prompt: msg.videoPrompt, kind: 'video' } : null
+          ].filter(Boolean).map((call, i) => ({ ...call, id: `call_${msgIndex}_${i}` }));
+          return [
+            {
+              role: 'assistant',
+              content: msg.content || '',
+              tool_calls: calls.map(call => ({
+                id: call.id,
+                type: 'function',
+                function: { name: call.name, arguments: JSON.stringify({ prompt: call.prompt }) }
+              }))
+            },
+            ...calls.map(call => ({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: `The ${call.kind} was generated and is already shown to the user.`
+            }))
+          ];
         }
         return { role: msg.role, content: msg.content };
       });
@@ -890,19 +1009,44 @@ document.addEventListener('DOMContentLoaded', () => {
         throw new Error(`API Error: ${response.status}${errorMessage ? ` - ${errorMessage}` : ''}`);
       }
 
-      if (currentPageKey === requestPageKey) removeTypingIndicator();
-
       const reader = response.body.getReader();
       const decoder = new TextDecoder('utf-8');
 
       let fullContent = '';
       const toolCalls = [];
-      
-      if (currentPageKey === requestPageKey) {
-        const msgDiv = appendMessage('ai', '');
-        window.activeStreams[requestPageKey].bubble = msgDiv.querySelector('.bubble');
-      }
-      
+      let progress = null;
+      const isMediaTool = name => name === 'generate_image' || name === 'generate_video';
+
+      // Keep the typing indicator until there is something to show, then create the bubble.
+      // Text goes into its own element so the generation card next to it is not overwritten.
+      const ensureBubble = () => {
+        const stream = window.activeStreams[requestPageKey];
+        if (!stream || currentPageKey !== requestPageKey) return null;
+        if (!stream.bubble || !stream.bubble.isConnected) {
+          removeTypingIndicator();
+          const msgDiv = appendMessage('ai', '');
+          stream.bubble = msgDiv.querySelector('.bubble');
+        }
+        if (!stream.textEl || !stream.bubble.contains(stream.textEl)) {
+          stream.textEl = document.createElement('div');
+          stream.textEl.innerHTML = stream.bubble.innerHTML;
+          stream.bubble.innerHTML = '';
+          stream.bubble.appendChild(stream.textEl);
+        }
+        return stream.bubble;
+      };
+
+      // Show the progress card as soon as the model starts a media tool call,
+      // instead of waiting for it to finish writing the prompt.
+      const showGenerationCard = kind => {
+        if (!progress) progress = createGenerationCard(kind);
+        const bubble = ensureBubble();
+        if (bubble && !bubble.contains(progress.element)) {
+          bubble.appendChild(progress.element);
+          chatHistory.scrollTop = chatHistory.scrollHeight;
+        }
+      };
+
       let buffer = '';
       let done = false;
 
@@ -927,15 +1071,18 @@ document.addEventListener('DOMContentLoaded', () => {
                       const slot = toolCalls[index] || (toolCalls[index] = { name: '', arguments: '' });
                       if (toolCall.function && toolCall.function.name) slot.name = toolCall.function.name;
                       if (toolCall.function && toolCall.function.arguments) slot.arguments += toolCall.function.arguments;
+                      if (isMediaTool(slot.name)) {
+                        showGenerationCard(slot.name === 'generate_video' ? 'video' : 'image');
+                      }
                     });
                   }
                   if (delta && delta.content) {
                     fullContent += delta.content;
                     window.activeStreams[requestPageKey].content = fullContent;
-                    
-                    if (currentPageKey === requestPageKey && window.activeStreams[requestPageKey].bubble) {
-                      const isNearBottom = chatHistory.scrollHeight - chatHistory.scrollTop - chatHistory.clientHeight < 50;
-                      window.activeStreams[requestPageKey].bubble.innerHTML = renderMarkdown(fullContent);
+
+                    const isNearBottom = chatHistory.scrollHeight - chatHistory.scrollTop - chatHistory.clientHeight < 50;
+                    if (ensureBubble()) {
+                      window.activeStreams[requestPageKey].textEl.innerHTML = renderMarkdown(fullContent);
                       if (isNearBottom) {
                         chatHistory.scrollTop = chatHistory.scrollHeight;
                       }
@@ -950,9 +1097,26 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
 
+      // Some replies describe the tool call as text instead of making it; treat those as the call.
+      if (!toolCalls.some(call => call && isMediaTool(call.name))) {
+        const textCall = parseTextMediaCall(fullContent);
+        if (textCall) {
+          toolCalls.push(textCall);
+          fullContent = '';
+          const stream = window.activeStreams[requestPageKey];
+          if (stream) {
+            stream.content = '';
+            if (stream.textEl) stream.textEl.innerHTML = '';
+          }
+        }
+      }
+
+      // Empty reply: still replace the typing indicator with a bubble, as before.
+      ensureBubble();
+
       // The model asked for an image or video: generate it with the matching API.
       const assistantMessage = { role: "assistant", content: fullContent };
-      const mediaCall = toolCalls.find(call => call && (call.name === 'generate_image' || call.name === 'generate_video'));
+      const mediaCall = toolCalls.find(call => call && isMediaTool(call.name));
       if (mediaCall) {
         const isVideo = mediaCall.name === 'generate_video';
         let mediaPrompt = '';
@@ -969,18 +1133,12 @@ document.addEventListener('DOMContentLoaded', () => {
         const getBubble = () => currentPageKey === requestPageKey && window.activeStreams[requestPageKey]
           ? window.activeStreams[requestPageKey].bubble
           : null;
-        const status = document.createElement('p');
-        status.className = 'media-generation-status';
-        status.textContent = isVideo ? 'Generating video... this can take a few minutes.' : 'Generating image...';
-        if (getBubble()) getBubble().appendChild(status);
-        if (currentPageKey === requestPageKey) chatHistory.scrollTop = chatHistory.scrollHeight;
+        showGenerationCard(isVideo ? 'video' : 'image');
 
         try {
           if (isVideo) {
             const videoUrl = await generateVideo(mediaPrompt, jobStatus => {
-              status.textContent = jobStatus === 'queued' || jobStatus === 'pending'
-                ? 'Video is queued... this can take a few minutes.'
-                : 'Generating video... this can take a few minutes.';
+              progress.setLabel(jobStatus === 'queued' ? 'Video is queued...' : 'Generating video...');
             });
             assistantMessage.videos = [videoUrl];
             assistantMessage.videoPrompt = mediaPrompt;
@@ -988,12 +1146,15 @@ document.addEventListener('DOMContentLoaded', () => {
             assistantMessage.images = [await generateImage(mediaPrompt)];
             assistantMessage.imagePrompt = mediaPrompt;
           }
-          status.remove();
+          await progress.complete();
           if (getBubble()) renderGeneratedMedia(getBubble(), assistantMessage);
         } catch (mediaError) {
-          if (mediaError.message.startsWith('Authentication failed')) throw mediaError;
+          if (mediaError.message.startsWith('Authentication failed')) {
+            progress.remove();
+            throw mediaError;
+          }
           console.error(mediaError);
-          status.remove();
+          progress.remove();
           assistantMessage.content = `${fullContent}\n\n⚠️ ${mediaError.message}`.trim();
           if (getBubble()) getBubble().innerHTML = renderMarkdown(assistantMessage.content);
         }
